@@ -65,7 +65,11 @@ static void SBYForward(BBBulletin *b) {
 // (SBYController -start is idempotent).
 %ctor {
     %init;
+    #ifdef SBY_VERSION
+    SBYLogf(@"dylib v%s loaded in %@", SBY_VERSION, [NSProcessInfo processInfo].processName);
+#else
     SBYLogf(@"dylib loaded in %@", [NSProcessInfo processInfo].processName);
+#endif
     dispatch_async(dispatch_get_main_queue(), ^{
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [[SBYController shared] start];

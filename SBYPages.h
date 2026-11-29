@@ -9,6 +9,7 @@
 @property (nonatomic) NSInteger liveFPS;     // >0: redraw this many times a second while on screen (smooth motion)
 @property (nonatomic, readonly) CFTimeInterval pageAge; // seconds since the page appeared
 + (void)setAnimationsSuspended:(BOOL)suspended;         // pause live redraws (e.g. while the screen is off)
++ (void)setDragSuspended:(BOOL)suspended;               // pause live redraws while pages are being swiped (smoother drag)
 // Draws one character of the time with the entrance pop (order>=0, staggered) and the digit-roll animation.
 - (void)drawChar:(NSString *)ch index:(NSUInteger)i order:(NSInteger)order at:(CGPoint)pt font:(UIFont *)font color:(UIColor *)color;
 - (void)tick;
@@ -40,5 +41,10 @@
 @interface SBYTimerPageView      : SBYPageView @end
 @interface SBYAlarmPageView      : SBYPageView @end  // ringing alarm with Snooze and Stop
 @interface SBYCallPageView       : SBYPageView @end  // incoming / active call with Accept, Decline, End
+
+// The small circle Now Playing shrinks into when you swipe it away (artwork, progress ring, equaliser).
+@interface SBYMiniPlayerView : UIView
+@property (nonatomic, strong) SBYTheme *theme;
+@end
 
 NSArray<Class> *SBYClockStyleClasses(void);

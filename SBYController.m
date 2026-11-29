@@ -73,6 +73,13 @@ enum { SBYViewWidgets = 0, SBYViewClock = 1 };
     SBYTimerPageView *_timerPage;
     SBYCallPageView *_callPage;
     SBYAlarmPageView *_alarmPage;
+    SBYMiniPlayerView *_mini;
+    BOOL _npMinimized;
+    SBYPageView *_dragTarget;
+    int _dragAxis, _dragDir;
+    BOOL _dragPastDetent;
+    UISelectionFeedbackGenerator *_dragHaptics;
+    NSInteger _dragNewIndex;
     BOOL _callDismissed, _alarmDismissed, _wasLocked;
     SBYPageView *_current;
     NSInteger _viewIndex, _styleIndex;
@@ -124,7 +131,11 @@ enum { SBYViewWidgets = 0, SBYViewClock = 1 };
     _started = YES;
     _lastMotion = [NSDate distantPast];
     _lastWake = [NSDate distantPast];
+#ifdef SBY_VERSION
+    SBYLog(@"started v%s (iOS %@)", SBY_VERSION, [UIDevice currentDevice].systemVersion);
+#else
     SBYLog(@"started (iOS %@)", [UIDevice currentDevice].systemVersion);
+#endif
 
     UIDevice *d = [UIDevice currentDevice];
     d.batteryMonitoringEnabled = YES;
@@ -418,6 +429,13 @@ enum { SBYViewWidgets = 0, SBYViewClock = 1 };
         pg.transform = CGAffineTransformIdentity;
     }
     _npDismissed = _timerDismissed = NO;
+    _npMinimized = NO;
+    [_mini removeFromSuperview];
+    _mini.alpha = 1;
+    _mini.transform = CGAffineTransformIdentity;
+    _dragTarget = nil;
+    _dragAxis = 0;
+    [SBYPageView setDragSuspended:NO];
 
     // Reopen on whichever view / style was used last, like StandBy does.
     _viewIndex = [SBYPrefs integerForKey:@"lastView"] == SBYViewWidgets ? SBYViewWidgets : SBYViewClock;
@@ -430,7 +448,7 @@ enum { SBYViewWidgets = 0, SBYViewClock = 1 };
     BOOL screenOff = [self isScreenBlanked];
     _wasBlanked = screenOff;
     _content.alpha = screenOff ? 1 : 0;                       // no animation needed if nobody can see it
-    _current.transform = screenOff ? CGAffineTransformIdentity : CGAffineTransformMakeScale(0.93, 0.93);
+    _current.transform = screenOff ? CGAffineTransformIdentity : CGAffineTransformMakeScale(1.06, 1.06);
     _win.hidden = NO;
     _loggedWindows = NO;
     [self hideSiblings];
@@ -439,7 +457,7 @@ enum { SBYViewWidgets = 0, SBYViewClock = 1 };
     [self coverChrome];
     [_hostVC setNeedsStatusBarAppearanceUpdate];
     if (!screenOff) {
-        [UIView animateWithDuration:0.8 delay:0 usingSpringWithDamping:0.85 initialSpringVelocity:0.2 options:0 animations:^{
+        [UIView animateWithDuration:1.0 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
             self->_content.alpha = 1;
             self->_current.transform = CGAffineTransformIdentity;
         } completion:nil];
@@ -496,6 +514,7 @@ enum { SBYViewWidgets = 0, SBYViewClock = 1 };
     _timerPage = [[SBYTimerPageView alloc] initWithFrame:CGRectZero];
     _callPage = [[SBYCallPageView alloc] initWithFrame:CGRectZero];
     _alarmPage = [[SBYAlarmPageView alloc] initWithFrame:CGRectZero];
+    _mini = [[SBYMiniPlayerView alloc] initWithFrame:CGRectZero];
     NSMutableArray *styles = [NSMutableArray array];
     for (Class k in SBYClockStyleClasses()) [styles addObject:[[k alloc] initWithFrame:CGRectZero]];
     _clockStyles = styles;
@@ -518,7 +537,8 @@ enum { SBYViewWidgets = 0, SBYViewClock = 1 };
     if (cs && !_callDismissed && [self callsViewEnabled]) return _callPage;
     NSDictionary *np = [SBYServices nowPlaying];
     BOOL playing = [SBYPrefs boolForKey:@"nowPlaying"] && np && [np[@"playing"] boolValue];
-    if (!playing) _npDismissed = NO;
+    if (![SBYServices nowPlaying]) _npMinimized = NO;
+    if (!playing && !_npMinimized) _npDismissed = NO;
     if (timerOn && !_timerDismissed) return _timerPage;
     if (playing && !_npDismissed) return _nowPlaying;
     return nil;
@@ -576,9 +596,13 @@ enum { SBYViewWidgets = 0, SBYViewClock = 1 };
     if (t.night != _lastNight) {
         _lastNight = t.night;
         [self applyBrightnessForTheme:t];
+        [UIView transitionWithView:_current duration:1.0 options:UIViewAnimationOptionTransitionCrossDissolve | UIViewAnimationOptionAllowUserInteraction
+                        animations:^{ self->_current.theme = t; } completion:nil];   // night <-> day crossfades
     }
     _current.theme = t;
     [_current tick];
+    [self updateMiniPlayer:t];
+    [self raiseOverlays];
 }
 
 // Night mode dims hard, like StandBy. (We can only sample ambient light before we dim,
@@ -767,35 +791,164 @@ enum { SBYViewWidgets = 0, SBYViewClock = 1 };
 //  tap                     -> Now Playing controls, stack editor
 //  long press              -> Clock: cycle colour / Widgets: edit the stack
 
-static CGFloat SBYRubber(CGFloat v) { return copysign(MIN(fabs(v) * 0.4, 70.0), v); }
+// iOS-style resistance: moves freely at first, then gets heavier and heavier (never passes the limit).
+static CGFloat SBYRubber(CGFloat v) {
+    const CGFloat limit = 90.0;
+    return copysign((1.0 - 1.0 / (fabs(v) * 0.5 / limit + 1.0)) * limit, v);
+}
+static CGFloat SBYSmooth(CGFloat x) { x = MAX(0, MIN(1, x)); return x * x * (3 - 2 * x); }
 
 - (void)pan:(UIPanGestureRecognizer *)g {
     if (!_current) return;
     switch (g.state) {
-        case UIGestureRecognizerStateChanged: [self panFollow:g]; break;
-        case UIGestureRecognizerStateEnded:   if (![self panEnded:g]) [self settleCurrent]; break;
+        case UIGestureRecognizerStateBegan:     _dragAxis = 0; _dragTarget = nil; break;
+        case UIGestureRecognizerStateChanged:   [self panFollow:g]; break;
+        case UIGestureRecognizerStateEnded:     if (![self panEnded:g]) [self settleCurrent]; break;
         case UIGestureRecognizerStateCancelled:
-        case UIGestureRecognizerStateFailed:  [self settleCurrent]; break;
+        case UIGestureRecognizerStateFailed:    [self settleCurrent]; break;
         default: break;
     }
 }
 
-// The page follows your finger (with rubber-band resistance) while you swipe.
+- (BOOL)isTakeover:(UIView *)v { return v == _nowPlaying || v == _timerPage || v == _callPage || v == _alarmPage; }
+
+// Like iOS 17: the next page is brought in under your finger and follows it 1:1, then settles or springs back.
 - (void)panFollow:(UIPanGestureRecognizer *)g {
     if ([_current isEditing]) return;
     CGPoint tr = [g translationInView:_content];
     CGPoint loc = [g locationInView:_content];
     if (loc.y - tr.y > _content.bounds.size.height - 70) return; // bottom-edge exit swipe: don't drag the page
-    BOOL overlay = (_current == _nowPlaying || _current == _timerPage || _current == _callPage || _current == _alarmPage);
-    BOOL horiz = fabs(tr.x) >= fabs(tr.y);
-    CGFloat dx = (overlay || horiz) ? tr.x : 0;
-    CGFloat dy = (overlay || (!horiz && _current != _widgets)) ? tr.y : 0;
-    _current.transform = CGAffineTransformMakeTranslation(SBYRubber(dx), SBYRubber(dy));
-    _current.alpha = 1.0 - MIN(0.35, hypot(dx, dy) / 300.0);
+    if ([self isTakeover:_current]) {
+        // takeovers follow your finger and shrink a little
+        CGFloat k = MIN(1, hypot(tr.x, tr.y) / 220);
+        _current.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(SBYRubber(tr.x), SBYRubber(tr.y)), 1 - 0.12 * k, 1 - 0.12 * k);
+        _current.alpha = 1 - 0.3 * k;
+        return;
+    }
+    CGFloat W = _content.bounds.size.width, H = _content.bounds.size.height;
+    if (_dragAxis == 0) {
+        if (hypot(tr.x, tr.y) < 10) return;
+        _dragAxis = fabs(tr.x) >= fabs(tr.y) ? 1 : 2;
+        [self prepareDragTarget:tr];
+    }
+    BOOL past = NO;   // crossed the point where letting go will switch pages
+    if (_dragAxis == 1) {
+        CGFloat dx = tr.x;
+        if (_dragTarget) {
+            CGFloat e = SBYSmooth(MIN(1, fabs(dx) / W));
+            _current.transform = CGAffineTransformMakeTranslation(dx, 0);
+            _current.alpha = 1 - 0.55 * e;
+            _dragTarget.transform = CGAffineTransformMakeTranslation(dx + _dragDir * W, 0);
+            _dragTarget.alpha = 0.4 + 0.6 * e;
+            past = fabs(dx) > W * 0.28;
+        } else {
+            _current.transform = CGAffineTransformMakeTranslation(SBYRubber(dx), 0);
+        }
+    } else if (_dragAxis == 2) {
+        CGFloat dy = tr.y;
+        if (_dragTarget) {
+            // the outgoing face drifts away and shrinks; the incoming one glides in under your finger and grows to size
+            CGFloat range = H * 0.55, p = MIN(1, fabs(dy) / range), e = SBYSmooth(p);
+            _current.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(0, dy * 0.55), 1 - 0.08 * e, 1 - 0.08 * e);
+            _current.alpha = 1 - SBYSmooth((p - 0.15) / 0.85);
+            _dragTarget.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(0, dy + _dragDir * range), 0.92 + 0.08 * e, 0.92 + 0.08 * e);
+            _dragTarget.alpha = SBYSmooth(p * 1.6);
+            past = fabs(dy) > H * 0.14;
+        } else if (_current != _widgets) {
+            _current.transform = CGAffineTransformMakeTranslation(0, SBYRubber(dy));
+        }
+        // Widgets: a vertical drag scrolls a stack when you let go; the page itself stays put.
+    }
+    if (_dragTarget && past != _dragPastDetent) {   // a small tick when you cross the point of no return, in both directions
+        _dragPastDetent = past;
+        [_dragHaptics selectionChanged];
+        [_dragHaptics prepare];
+    }
+}
+- (void)prepareDragTarget:(CGPoint)tr {
+    _dragTarget = nil;
+    SBYPageView *target = nil;
+    if (_dragAxis == 1) {
+        _dragDir = tr.x < 0 ? 1 : -1;
+        NSInteger nv = _viewIndex + _dragDir;
+        if (nv >= SBYViewWidgets && nv <= SBYViewClock) {
+            _dragNewIndex = nv;
+            target = (nv == SBYViewWidgets) ? (SBYPageView *)_widgets : _clockStyles[_styleIndex];
+        }
+    } else if (_viewIndex == SBYViewClock) {
+        _dragDir = tr.y < 0 ? 1 : -1;
+        NSInteger ns = _styleIndex + _dragDir;
+        if (ns >= 0 && ns < (NSInteger)_clockStyles.count) { _dragNewIndex = ns; target = _clockStyles[ns]; }
+    }
+    if (!target || target == _current) return;
+    target.theme = [SBYTheme current];
+    target.frame = CGRectOffset(_content.bounds, _shift.x, _shift.y);
+    target.alpha = 0;
+    [_content addSubview:target];
+    [self raiseOverlays];
+    _dragTarget = target;
+    _dragPastDetent = NO;
+    if (!_dragHaptics) _dragHaptics = [UISelectionFeedbackGenerator new];
+    [_dragHaptics prepare];
+    [SBYPageView setDragSuspended:YES];   // no background redraws while the pages are moving: keeps the drag smooth
 }
 
+// Finishing the swipe: the settle carries the speed of your flick instead of starting from rest.
+- (void)commitDragWithVelocity:(CGPoint)vel {
+    SBYPageView *old = _current, *next = _dragTarget;
+    int axis = _dragAxis, dir = _dragDir;
+    NSInteger idx = _dragNewIndex;
+    BOOL crossedDetent = _dragPastDetent;
+    _dragTarget = nil;
+    _dragAxis = 0;
+    _dragPastDetent = NO;
+    if (axis == 1) { _viewIndex = idx; [SBYPrefs setInteger:idx forKey:@"lastView"]; }
+    else { _styleIndex = idx; [SBYPrefs setInteger:idx forKey:@"lastStyle"]; }
+    _current = next;
+    if (!crossedDetent) [_dragHaptics selectionChanged];   // a quick flick never crossed the detent: still give the tick
+    CGFloat W = _content.bounds.size.width, H = _content.bounds.size.height;
+    CGFloat v = axis == 1 ? vel.x : vel.y, dist = axis == 1 ? W : H * 0.55;
+    CGFloat springV = MIN(4.0, fabs(v) / MAX(1.0, dist));
+    NSTimeInterval dur = MAX(0.4, MIN(0.62, 0.62 - fabs(v) / 6000.0));
+    [UIView animateWithDuration:dur delay:0 usingSpringWithDamping:0.92 initialSpringVelocity:springV
+                        options:UIViewAnimationOptionAllowUserInteraction animations:^{
+        next.transform = CGAffineTransformIdentity;
+        next.alpha = 1;
+        old.transform = axis == 1 ? CGAffineTransformMakeTranslation(-dir * W, 0)
+                                  : CGAffineTransformScale(CGAffineTransformMakeTranslation(0, -dir * H * 0.4), 0.92, 0.92);
+        old.alpha = 0;
+    } completion:^(BOOL finished) {
+        [old removeFromSuperview];
+        old.alpha = 1;
+        old.transform = CGAffineTransformIdentity;
+        [SBYPageView setDragSuspended:NO];
+    }];
+}
+- (void)cancelDragWithVelocity:(CGPoint)vel {
+    SBYPageView *cur = _current, *t = _dragTarget;
+    int axis = _dragAxis, dir = _dragDir;
+    _dragTarget = nil;
+    _dragAxis = 0;
+    _dragPastDetent = NO;
+    CGFloat W = _content.bounds.size.width, H = _content.bounds.size.height;
+    [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.88 initialSpringVelocity:MIN(2.5, 0.4 + fabs(axis == 1 ? vel.x : vel.y) / 1500.0)
+                        options:UIViewAnimationOptionAllowUserInteraction animations:^{
+        cur.transform = CGAffineTransformIdentity;
+        cur.alpha = 1;
+        t.alpha = 0;
+        t.transform = axis == 1 ? CGAffineTransformMakeTranslation(dir * W, 0)
+                                : CGAffineTransformScale(CGAffineTransformMakeTranslation(0, dir * H * 0.55), 0.92, 0.92);
+    } completion:^(BOOL finished) {
+        [t removeFromSuperview];
+        t.transform = CGAffineTransformIdentity;
+        t.alpha = 1;
+        [SBYPageView setDragSuspended:NO];
+    }];
+}
 // Spring back when the swipe didn't lead anywhere.
 - (void)settleCurrent {
+    if (_dragTarget) { [self cancelDragWithVelocity:CGPointZero]; return; }
+    _dragAxis = 0;
     UIView *c = _current;
     [UIView animateWithDuration:0.55 delay:0 usingSpringWithDamping:0.72 initialSpringVelocity:0.3
                         options:UIViewAnimationOptionAllowUserInteraction animations:^{
@@ -813,14 +966,18 @@ static CGFloat SBYRubber(CGFloat v) { return copysign(MIN(fabs(v) * 0.4, 70.0), 
     CGPoint start = CGPointMake(loc.x - tr.x, loc.y - tr.y);
 
     if (start.y > _content.bounds.size.height - 70 && (tr.y < -50 || fastY) && tr.y < 0 && fabs(tr.y) > fabs(tr.x)) {
+        if (_dragTarget) { [_dragTarget removeFromSuperview]; _dragTarget = nil; }
+        _dragAxis = 0;
+        [SBYPageView setDragSuspended:NO];
         _suppressed = YES;
         _previewMode = NO;
         [self hide];
         return YES;
     }
-    if (_current == _nowPlaying || _current == _timerPage || _current == _callPage || _current == _alarmPage) {
+    if ([self isTakeover:_current]) {
         if (hypot(tr.x, tr.y) > 60 || fastX || fastY) {
-            if (_current == _nowPlaying) _npDismissed = YES; else if (_current == _callPage) _callDismissed = YES; else if (_current == _alarmPage) _alarmDismissed = YES; else _timerDismissed = YES;
+            if (_current == _nowPlaying) { [self minimizeNowPlaying]; return YES; }   // shrinks into the little circle
+            if (_current == _callPage) _callDismissed = YES; else if (_current == _alarmPage) _alarmDismissed = YES; else _timerDismissed = YES;
             [self swapTo:[self baseView] dx:(tr.x < 0 ? 1 : -1) dy:0];
             return YES;
         }
@@ -828,33 +985,138 @@ static CGFloat SBYRubber(CGFloat v) { return copysign(MIN(fabs(v) * 0.4, 70.0), 
     }
     if ([_current isEditing]) return NO;
 
-    if (fabs(tr.x) > fabs(tr.y) && (fabs(tr.x) > 60 || fastX)) {
-        NSInteger target = _viewIndex + (tr.x < 0 ? 1 : -1);
-        if (target >= SBYViewWidgets && target <= SBYViewClock && target != _viewIndex) {
-            _viewIndex = target;
-            [SBYPrefs setInteger:_viewIndex forKey:@"lastView"];
-            [self swapTo:[self baseView] dx:(tr.x < 0 ? 1 : -1) dy:0];
-            return YES;
-        }
-    } else if (fabs(tr.y) > 60 || fastY) {
-        int d = tr.y < 0 ? 1 : -1; // swipe up = next
-        if (_viewIndex == SBYViewClock) {
-            NSInteger ni = _styleIndex + d;
-            if (ni >= 0 && ni < (NSInteger)_clockStyles.count) {
-                _styleIndex = ni;
-                [SBYPrefs setInteger:ni forKey:@"lastStyle"];
-                [self swapTo:_clockStyles[ni] dx:0 dy:d];
-                return YES;
-            }
-        } else {
-            [_widgets scrollStack:(start.x < _content.bounds.size.width / 2 ? 0 : 1) by:d];
-        }
+    if (_dragTarget) {
+        CGFloat W = _content.bounds.size.width, H = _content.bounds.size.height;
+        BOOL commit = _dragAxis == 1 ? (fabs(tr.x) > W * 0.28 || (fabs(vel.x) > 600 && vel.x * _dragDir < 0))
+                                     : (fabs(tr.y) > H * 0.14 || (fabs(vel.y) > 600 && vel.y * _dragDir < 0));
+        if (commit) [self commitDragWithVelocity:vel]; else [self cancelDragWithVelocity:vel];
+        return YES;
     }
+    if (_dragAxis == 2 && _viewIndex == SBYViewWidgets && (fabs(tr.y) > 40 || fastY)) {
+        [_widgets scrollStack:(start.x < _content.bounds.size.width / 2 ? 0 : 1) by:(tr.y < 0 ? 1 : -1)];
+    }
+    _dragAxis = 0;
     return NO;
+}
+
+#pragma mark - Now Playing: minimise into a little circle, tap to bring it back
+
+- (CGRect)miniFrame {
+    CGFloat d = MAX(54, _content.bounds.size.height * 0.15);
+    return CGRectMake((_content.bounds.size.width - d) / 2, 14, d, d);
+}
+
+- (void)raiseOverlays {
+    if (_mini.superview == _content) [_content bringSubviewToFront:_mini];
+    if (_swatch.superview == _content) [_content bringSubviewToFront:_swatch];
+    if (_banner.superview == _content) [_content bringSubviewToFront:_banner];
+}
+
+// Swiped away: the full Now Playing screen shrinks and flies up into a small circle at the top.
+- (void)minimizeNowPlaying {
+    if (_current != _nowPlaying || !_mini) return;
+    SBYPageView *np = _nowPlaying, *base = [self baseView];
+    CGRect mf = [self miniFrame];
+    SBYTheme *t = [SBYTheme current];
+    _npDismissed = YES;
+    _npMinimized = YES;
+
+    _mini.theme = t;
+    _mini.frame = mf;
+    _mini.alpha = 0;
+    _mini.transform = CGAffineTransformMakeScale(0.25, 0.25);
+    [_content addSubview:_mini];
+
+    base.theme = t;
+    base.transform = CGAffineTransformIdentity;
+    base.frame = CGRectOffset(_content.bounds, _shift.x, _shift.y);
+    base.alpha = 0;
+    [_content insertSubview:base belowSubview:np];
+    _current = base;
+
+    CGFloat dx = CGRectGetMidX(mf) - np.center.x, dy = CGRectGetMidY(mf) - np.center.y;
+    [[UIImpactFeedbackGenerator new] impactOccurred];
+    [UIView animateWithDuration:0.7 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0.3
+                        options:UIViewAnimationOptionAllowUserInteraction animations:^{
+        np.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(dx, dy), 0.1, 0.1);
+        np.alpha = 0;
+        base.alpha = 1;
+        self->_mini.alpha = 1;
+        self->_mini.transform = CGAffineTransformIdentity;
+    } completion:^(BOOL finished) {
+        [np removeFromSuperview];
+        np.transform = CGAffineTransformIdentity;
+        np.alpha = 1;
+    }];
+}
+
+// Tapped the circle: Now Playing grows back out of it.
+- (void)expandNowPlaying {
+    if (!_npMinimized || _mini.superview != _content) return;
+    SBYPageView *np = _nowPlaying, *old = _current;
+    CGRect mf = _mini.frame;
+    SBYTheme *t = [SBYTheme current];
+    _npMinimized = NO;
+    _npDismissed = NO;
+
+    np.theme = t;
+    np.transform = CGAffineTransformIdentity;
+    np.frame = CGRectOffset(_content.bounds, _shift.x, _shift.y);
+    CGFloat dx = CGRectGetMidX(mf) - np.center.x, dy = CGRectGetMidY(mf) - np.center.y;
+    np.alpha = 0;
+    np.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(dx, dy), 0.1, 0.1);
+    [_content addSubview:np];
+    [self raiseOverlays];
+    _current = np;
+
+    [[UIImpactFeedbackGenerator new] impactOccurred];
+    [UIView animateWithDuration:0.7 delay:0 usingSpringWithDamping:0.85 initialSpringVelocity:0.2
+                        options:UIViewAnimationOptionAllowUserInteraction animations:^{
+        np.transform = CGAffineTransformIdentity;
+        np.alpha = 1;
+        old.alpha = 0;
+        self->_mini.alpha = 0;
+        self->_mini.transform = CGAffineTransformMakeScale(0.25, 0.25);
+    } completion:^(BOOL finished) {
+        if (old != np) { [old removeFromSuperview]; old.alpha = 1; old.transform = CGAffineTransformIdentity; }
+        [self->_mini removeFromSuperview];
+        self->_mini.alpha = 1;
+        self->_mini.transform = CGAffineTransformIdentity;
+    }];
+}
+
+// Keeps the circle in sync with playback: shows while minimised, fades away when nothing is playing.
+- (void)updateMiniPlayer:(SBYTheme *)t {
+    BOOL enabled = [SBYPrefs boolForKey:@"nowPlaying"];
+    NSDictionary *np = [SBYServices nowPlaying];
+    if (!np || !enabled) _npMinimized = NO;
+    BOOL wanted = _npMinimized && _current != _callPage && _current != _alarmPage;
+    if (wanted && _mini.superview != _content) {
+        _mini.theme = t;
+        _mini.frame = [self miniFrame];
+        _mini.alpha = 0;
+        _mini.transform = CGAffineTransformMakeScale(0.4, 0.4);
+        [_content addSubview:_mini];
+        UIView *m = _mini;
+        [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0.2 options:0 animations:^{
+            m.alpha = 1;
+            m.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    } else if (!wanted && _mini.superview == _content && _current != _nowPlaying) {
+        UIView *m = _mini;
+        [UIView animateWithDuration:0.35 animations:^{ m.alpha = 0; m.transform = CGAffineTransformMakeScale(0.4, 0.4); }
+                         completion:^(BOOL f) { if (!self->_npMinimized) { [m removeFromSuperview]; m.alpha = 1; m.transform = CGAffineTransformIdentity; } }];
+    }
+    if (_mini.superview == _content) _mini.theme = t;
 }
 
 - (void)tap:(UITapGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateEnded || !_current) return;
+    CGPoint cp = [g locationInView:_content];
+    if (_npMinimized && _mini.superview == _content && CGRectContainsPoint(CGRectInset(_mini.frame, -16, -16), cp)) {
+        [self expandNowPlaying];
+        return;
+    }
     CGPoint p = [_content convertPoint:[g locationInView:_content] toView:_current];
     [_current handleTapAt:p];
 }
@@ -896,11 +1158,10 @@ static CGFloat SBYRubber(CGFloat v) { return copysign(MIN(fabs(v) * 0.4, 70.0), 
     next.frame = CGRectOffset(_content.bounds, _shift.x, _shift.y);
     next.alpha = 0;
     next.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(dx * 60, dy * 110), 0.96, 0.96);
-    if (_banner.superview == _content) [_content insertSubview:next belowSubview:_banner];
-    else if (_swatch.superview == _content) [_content insertSubview:next belowSubview:_swatch];
-    else [_content addSubview:next];
+    [_content addSubview:next];
+    [self raiseOverlays];
     _current = next;
-    [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.88 initialSpringVelocity:0.4 options:UIViewAnimationOptionAllowUserInteraction animations:^{
+    [UIView animateWithDuration:0.55 delay:0 usingSpringWithDamping:0.96 initialSpringVelocity:0.2 options:UIViewAnimationOptionAllowUserInteraction animations:^{
         next.alpha = 1;
         next.transform = CGAffineTransformIdentity;
         old.alpha = 0;
@@ -1040,10 +1301,24 @@ static BOOL SBYIsChromeClass(NSString *cn) {
     [UIView animateWithDuration:0.3 animations:^{ v.alpha = 0; }];
 }
 
-// Everything else inside the lock screen's window (torch, camera, padlock, "Swipe up to unlock", clock...).
+// Everything else inside the lock screen's window (torch, camera, padlock, clock, the wallpaper host...). These are pushed
+// *behind* StandBy in z-order instead of being faded to alpha 0. Fading a view to 0 makes iOS treat whatever it hosts as
+// off-screen, and the lock screen wallpaper (a hosted PosterBoard scene) then stayed blank after StandBy closed until you
+// locked and unlocked. Behind an opaque StandBy they are just as hidden, but they keep rendering.
+- (void)demoteView:(UIView *)v {
+    if (!v || v == _content) return;
+    if (!_hiddenViews) _hiddenViews = [NSMutableArray array];
+    for (NSDictionary *d in _hiddenViews) {
+        if (d[@"v"] == v) { if (v.layer.zPosition > -49999) v.layer.zPosition = -50000; return; }
+    }
+    [_hiddenViews addObject:@{ @"v": v, @"z": @(v.layer.zPosition) }];
+    v.layer.zPosition = -50000;
+    SBYLog(@"moved system view %@ behind StandBy (stays visible so the wallpaper keeps rendering)", NSStringFromClass([v class]));
+}
+
 - (void)hideSiblings {
     if (![SBYPrefs boolForKey:@"hideSystemUI"] || !_onHost || !_content.superview) return;
-    for (UIView *v in [_content.superview.subviews copy]) if (v != _content) [self hideView:v];
+    for (UIView *v in [_content.superview.subviews copy]) if (v != _content) [self demoteView:v];
 }
 
 - (void)scanHide:(UIView *)v depth:(int)depth {
@@ -1077,9 +1352,16 @@ static BOOL SBYIsChromeClass(NSString *cn) {
     NSArray *items = _hiddenViews;
     _hiddenViews = nil;
     if (!items.count) return;
-    [UIView animateWithDuration:0.3 animations:^{
-        for (NSDictionary *d in items) ((UIView *)d[@"v"]).alpha = [d[@"a"] doubleValue];
+    for (NSDictionary *d in items)        // views moved behind StandBy go back to their own z-order straight away
+        if (d[@"z"]) ((UIView *)d[@"v"]).layer.zPosition = [d[@"z"] doubleValue];
+    [UIView animateWithDuration:0.3 animations:^{   // views that were faded out (status bar etc.) fade back in
+        for (NSDictionary *d in items) if (d[@"a"]) ((UIView *)d[@"v"]).alpha = [d[@"a"] doubleValue];
     }];
+    [CATransaction flush];
+    for (NSDictionary *d in items) {
+        UIView *v = d[@"v"];
+        SBYLog(@"restored %@ alpha=%.2f z=%.0f hidden=%d", NSStringFromClass([v class]), v.alpha, v.layer.zPosition, v.hidden);
+    }
 }
 
 #pragma mark - Putting StandBy above the status bar and home indicator

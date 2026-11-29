@@ -16,7 +16,8 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = StandBy16
 StandBy16_FILES = Tweak.x SBYController.m SBYPages.m SBYServices.m SBYTheme.m
-StandBy16_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-variable -Wno-arc-performSelector-leaks
+SBY_VERSION := $(shell sed -n 's/^Version: //p' control)
+StandBy16_CFLAGS = -DSBY_VERSION=\"$(SBY_VERSION)\" -fobjc-arc -Wno-deprecated-declarations -Wno-unused-variable -Wno-arc-performSelector-leaks
 StandBy16_FRAMEWORKS = UIKit CoreGraphics QuartzCore CoreTelephony CoreMotion CoreImage
 
 SUBPROJECTS += StandBy16Preview StandBy16Prefs

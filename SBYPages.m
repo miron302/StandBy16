@@ -39,7 +39,7 @@ static CGFloat SBYEaseInOutCubic(CGFloat x) {
     return x < 0.5 ? 4 * x * x * x : 1 - pow(-2 * x + 2, 3) / 2;
 }
 
-static BOOL sAnimationsSuspended;
+static BOOL sAnimationsSuspended, sDragSuspended;
 
 #pragma mark - Base
 
@@ -49,6 +49,7 @@ static BOOL sAnimationsSuspended;
     NSTimer *_liveTimer, *_rollTimer;
 }
 + (void)setAnimationsSuspended:(BOOL)suspended { sAnimationsSuspended = suspended; }
++ (void)setDragSuspended:(BOOL)suspended { sDragSuspended = suspended; }
 @synthesize theme = _theme;
 
 - (instancetype)initWithFrame:(CGRect)f {
@@ -90,7 +91,7 @@ static BOOL sAnimationsSuspended;
 
 - (void)rollStep {
     [self setNeedsDisplay];
-    if (CACurrentMediaTime() - _rollT0 > 0.6) { [_rollTimer invalidate]; _rollTimer = nil; _prevTime = nil; }
+    if (CACurrentMediaTime() - _rollT0 > 0.7) { [_rollTimer invalidate]; _rollTimer = nil; _prevTime = nil; }
 }
 
 // Pages that move continuously (floating digits, sweeping hands, progress) get a light redraw timer while visible.
@@ -108,7 +109,7 @@ static BOOL sAnimationsSuspended;
         _prevTime = nil;
     }
 }
-- (void)liveStep { if (!sAnimationsSuspended) [self setNeedsDisplay]; }
+- (void)liveStep { if (!sAnimationsSuspended && !sDragSuspended) [self setNeedsDisplay]; }
 - (CFTimeInterval)pageAge { return CACurrentMediaTime() - _appearT; }
 
 - (void)drawChar:(NSString *)ch index:(NSUInteger)i order:(NSInteger)order at:(CGPoint)pt font:(UIFont *)font color:(UIColor *)color {
@@ -124,18 +125,22 @@ static BOOL sAnimationsSuspended;
         CGContextTranslateCTM(c, -(pt.x + cw / 2), -pt.y);
     }
     NSString *old = (_prevTime && i < _prevTime.length) ? [_prevTime substringWithRange:NSMakeRange(i, 1)] : nil;
-    CGFloat prog = old ? SBYEaseInOutCubic((CACurrentMediaTime() - _rollT0) / 0.5) : 1;
+    CGFloat prog = old ? SBYEaseInOutCubic((CACurrentMediaTime() - _rollT0) / 0.6) : 1;
     if (!old || prog >= 1 || [old isEqualToString:ch]) {
         SBYDrawTextAt(ch, font, color, pt, NSTextAlignmentLeft, 0);
     } else {
-        CGFloat amp = font.pointSize * 0.30;
-        CGContextSaveGState(c);
-        CGContextSetAlpha(c, (1 - prog) * 1.0);
-        SBYDrawTextAt(old, font, color, CGPointMake(pt.x, pt.y - amp * prog), NSTextAlignmentLeft, 0);
+        CGFloat amp = font.pointSize * 0.38;
+        CGContextSaveGState(c);   // the old digit lifts, shrinks a little and fades
+        CGContextSetAlpha(c, 1 - prog);
+        CGContextTranslateCTM(c, pt.x + cw / 2, pt.y - amp * prog);
+        CGContextScaleCTM(c, 1 - 0.1 * prog, 1 - 0.1 * prog);
+        SBYDrawTextAt(old, font, color, CGPointMake(-cw / 2, 0), NSTextAlignmentLeft, 0);
         CGContextRestoreGState(c);
-        CGContextSaveGState(c);
+        CGContextSaveGState(c);   // the new digit rises in from below, growing to size
         CGContextSetAlpha(c, prog);
-        SBYDrawTextAt(ch, font, color, CGPointMake(pt.x, pt.y + amp * (1 - prog)), NSTextAlignmentLeft, 0);
+        CGContextTranslateCTM(c, pt.x + cw / 2, pt.y + amp * (1 - prog));
+        CGContextScaleCTM(c, 0.9 + 0.1 * prog, 0.9 + 0.1 * prog);
+        SBYDrawTextAt(ch, font, color, CGPointMake(-cw / 2, 0), NSTextAlignmentLeft, 0);
         CGContextRestoreGState(c);
     }
     CGContextRestoreGState(c);
@@ -739,6 +744,10 @@ static const SBYWidgetFn kWidgetFns[SBY_WIDGET_N] = { SBYWidgetClock, SBYWidgetA
 @implementation SBYWidgetsPageView {
     NSMutableArray<NSNumber *> *_orderL, *_orderR;
     NSInteger _idx[2];
+    NSInteger _fromIdx[2];
+    CFTimeInterval _slideT0[2];
+    int _slideDir[2];
+    NSTimer *_slideTimer;
     NSInteger _editing;                 // -1 none, else side being edited
     CFTimeInterval _lastTouch, _lastSmart;
     CGRect _rowRects[SBY_WIDGET_N], _doneRect, _editRect;
@@ -788,9 +797,18 @@ static const SBYWidgetFn kWidgetFns[SBY_WIDGET_N] = { SBYWidgetClock, SBYWidgetA
     NSInteger n = [self orderForSide:side].count;
     NSInteger ni = MAX(0, MIN(n - 1, _idx[side] + delta));
     if (ni == _idx[side]) return;
+    _fromIdx[side] = _idx[side];
     _idx[side] = ni;
+    _slideDir[side] = delta > 0 ? 1 : -1;
+    _slideT0[side] = CACurrentMediaTime();
     [SBYPrefs setInteger:ni forKey:side == 0 ? @"leftStack" : @"rightStack"];
-    [self redrawDissolve];
+    if (!_slideTimer) _slideTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 60 target:self selector:@selector(slideStep) userInfo:nil repeats:YES];
+}
+
+- (void)slideStep {
+    [self setNeedsDisplay];
+    CFTimeInterval now = CACurrentMediaTime();
+    if (now - _slideT0[0] > 0.6 && now - _slideT0[1] > 0.6) { [_slideTimer invalidate]; _slideTimer = nil; }
 }
 
 #pragma mark Smart Rotate
@@ -891,7 +909,23 @@ static const SBYWidgetFn kWidgetFns[SBY_WIDGET_N] = { SBYWidgetClock, SBYWidgetA
         NSMutableArray *o = [self orderForSide:s];
         if (_editing == s) { [self drawEditPanel:c rect:S side:s theme:t]; continue; }
         NSInteger wid = [o[MIN((NSUInteger)_idx[s], o.count - 1)] integerValue];
-        kWidgetFns[wid](c, S, t);
+        CFTimeInterval slideAge = CACurrentMediaTime() - _slideT0[s];
+        if (_slideT0[s] > 0 && slideAge < 0.55 && _fromIdx[s] >= 0 && _fromIdx[s] < (NSInteger)o.count) {
+            CGFloat sp = SBYEaseInOutCubic(slideAge / 0.55), off = S.size.height * 0.3;
+            NSInteger oldWid = [o[_fromIdx[s]] integerValue];
+            CGContextSaveGState(c);   // the old widget slides away and fades...
+            CGContextSetAlpha(c, 1 - sp);
+            CGContextTranslateCTM(c, 0, -_slideDir[s] * off * sp);
+            kWidgetFns[oldWid](c, S, t);
+            CGContextRestoreGState(c);
+            CGContextSaveGState(c);   // ...while the new one slides in
+            CGContextSetAlpha(c, sp);
+            CGContextTranslateCTM(c, 0, _slideDir[s] * off * (1 - sp));
+            kWidgetFns[wid](c, S, t);
+            CGContextRestoreGState(c);
+        } else {
+            kWidgetFns[wid](c, S, t);
+        }
         CGFloat dx = CGRectGetMaxX(S) + 12, gap = 12;
         CGFloat y0 = b.size.height / 2 - (o.count - 1) * gap / 2;
         for (NSUInteger i = 0; i < o.count; i++)
@@ -1218,6 +1252,95 @@ static NSString *SBYClockText(double sec) {
         SBYDrawSymbol(accept ? @"phone.fill" : @"phone.down.fill", t.night ? [UIColor blackColor] : [UIColor whiteColor],
                       CGRectMake(bx - bd * 0.22, by - bd * 0.22, bd * 0.44, bd * 0.44));
         SBYDrawTextAt(accept ? @"Accept" : (incoming ? @"Decline" : @"End"), lf, t.primary, CGPointMake(bx, by + bd / 2 + h * 0.06), NSTextAlignmentCenter, 0);
+    }
+}
+@end
+
+#pragma mark - Mini player (the little circle Now Playing shrinks into)
+
+@implementation SBYMiniPlayerView {
+    NSTimer *_timer;
+}
+
+- (instancetype)initWithFrame:(CGRect)f {
+    if ((self = [super initWithFrame:f])) {
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+        self.contentMode = UIViewContentModeRedraw;
+    }
+    return self;
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    [_timer invalidate];
+    _timer = nil;
+    if (self.window) _timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 24 target:self selector:@selector(step) userInfo:nil repeats:YES];
+}
+- (void)step { if (!sAnimationsSuspended && !sDragSuspended) [self setNeedsDisplay]; }
+
+- (void)drawRect:(CGRect)rect {
+    CGContextRef c = UIGraphicsGetCurrentContext();
+    NSDictionary *np = [SBYServices nowPlaying];
+    if (!np) return;
+    SBYTheme *t = self.theme ?: [SBYTheme current];
+    CGRect b = self.bounds;
+    CGFloat d = b.size.width;
+    UIColor *accent = t.night ? t.bright : [UIColor whiteColor];
+
+    [[UIColor colorWithWhite:0.07 alpha:1] setFill];
+    [[UIBezierPath bezierPathWithOvalInRect:b] fill];
+
+    // artwork, dimmed so the bars read on top of it
+    UIImage *art = np[@"artwork"];
+    CGRect ar = CGRectInset(b, d * 0.1, d * 0.1);
+    CGContextSaveGState(c);
+    [[UIBezierPath bezierPathWithOvalInRect:ar] addClip];
+    if (art) {
+        [art drawInRect:ar];
+        if (t.night) {
+            CGContextSetBlendMode(c, kCGBlendModeColor);
+            CGContextSetFillColorWithColor(c, t.bright.CGColor);
+            CGContextFillRect(c, ar);
+            CGContextSetBlendMode(c, kCGBlendModeNormal);
+        }
+    } else {
+        [[t.faint colorWithAlphaComponent:0.6] setFill];
+        UIRectFill(ar);
+        SBYDrawSymbol(@"music.note", t.primary, CGRectInset(ar, d * 0.22, d * 0.22));
+    }
+    CGContextSetFillColorWithColor(c, [UIColor colorWithWhite:0 alpha:0.32].CGColor);
+    CGContextFillRect(c, ar);
+    CGContextRestoreGState(c);
+
+    // equalizer bars while playing, pause glyph when paused
+    if ([np[@"playing"] boolValue]) {
+        CFTimeInterval age = CACurrentMediaTime();
+        CGFloat bw = d * 0.055, gap = d * 0.045, base = CGRectGetMidY(b) + d * 0.15;
+        for (int i = 0; i < 4; i++) {
+            CGFloat hgt = d * (0.07 + 0.15 * (0.5 + 0.5 * sin(age * 7.5 + i * 1.7)));
+            CGFloat x = CGRectGetMidX(b) + (i - 1.5) * (bw + gap) - bw / 2;
+            [accent setFill];
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(x, base - hgt, bw, hgt) cornerRadius:bw / 2] fill];
+        }
+    } else {
+        SBYDrawSymbol(@"pause.fill", accent, CGRectMake(CGRectGetMidX(b) - d * 0.12, CGRectGetMidY(b) - d * 0.14, d * 0.24, d * 0.28));
+    }
+
+    // progress ring
+    double dur = [np[@"duration"] doubleValue], el = [np[@"elapsed"] doubleValue];
+    CGFloat prog = dur > 0 ? MIN(1, el / dur) : 0;
+    CGFloat r = d / 2 - 2.5;
+    UIBezierPath *track = [UIBezierPath bezierPathWithArcCenter:CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b)) radius:r startAngle:0 endAngle:2 * M_PI clockwise:YES];
+    track.lineWidth = 3;
+    [[accent colorWithAlphaComponent:0.22] setStroke];
+    [track stroke];
+    if (prog > 0) {
+        UIBezierPath *arc = [UIBezierPath bezierPathWithArcCenter:CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b)) radius:r startAngle:-M_PI_2 endAngle:-M_PI_2 + 2 * M_PI * prog clockwise:YES];
+        arc.lineWidth = 3;
+        arc.lineCapStyle = kCGLineCapRound;
+        [accent setStroke];
+        [arc stroke];
     }
 }
 @end

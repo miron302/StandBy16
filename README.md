@@ -1,7 +1,7 @@
 # StandBy16
 
 StandBy for iPhones on iOS 16. Plug in, lock, turn it sideways, and your phone becomes a bedside clock.
-Made for iPhone X on iOS 16 with a rootless jailbreak (palera1n / Dopamine). **Version 1.0.3**
+Made for iPhone X on iOS 16 with a rootless jailbreak (palera1n / Dopamine). **Version 1.0.4**
 
 ## Install
 Install the `.deb` with Sileo or Filza, then respring. Open **Settings > StandBy16** to customize it.
@@ -16,6 +16,8 @@ Install the `.deb` with Sileo or Filza, then respring. Open **Settings > StandBy
 - **Always On** (Settings > StandBy16 > Display) keeps StandBy lit and dims it after 15 seconds; touch to brighten.
   To turn the screen off, swipe up from the bottom edge to leave StandBy, then press the side button.
 - Now Playing, timers, alarms, notifications and calls take over the screen when they happen.
+- Swipe a Now Playing screen away and it shrinks into a small circle at the top (artwork, progress, equalizer).
+  Tap the circle to bring it back.
 
 ## Settings
 - **Colors:** pick your own color for normal mode and for night mode.
