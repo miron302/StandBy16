@@ -1,6 +1,7 @@
 #import "SBYServices.h"
 #import "SBYTheme.h"
 #import <dlfcn.h>
+#import <objc/runtime.h>
 
 NSString *const SBYServicesDidUpdate = @"SBYServicesDidUpdate";
 
@@ -39,7 +40,19 @@ static id SBYAlarmManagerInstance(void) {
     dispatch_once(&once, ^{
         dlopen("/System/Library/PrivateFrameworks/MobileTimer.framework/MobileTimer", RTLD_NOW);
         Class c = NSClassFromString(@"MTAlarmManager");
-        if (c) mgr = [[c alloc] init];
+        if (c) {
+            mgr = [[c alloc] init];
+            unsigned n = 0;
+            Method *ms = class_copyMethodList(c, &n);
+            NSMutableArray *names = [NSMutableArray array];
+            for (unsigned i = 0; i < n; i++) {
+                NSString *name = NSStringFromSelector(method_getName(ms[i]));
+                NSString *l = name.lowercaseString;
+                if ([l containsString:@"snooze"] || [l containsString:@"dismiss"] || [l containsString:@"stop"]) [names addObject:name];
+            }
+            free(ms);
+            SBYLog(@"MTAlarmManager snooze/dismiss/stop methods: %@", [names componentsJoinedByString:@", "]);
+        }
     });
     return mgr;
 }
@@ -337,7 +350,9 @@ static CFAbsoluteTime sLastAlarmCheck;
     sLastAlarmCheck = CFAbsoluteTimeGetCurrent();
 
     if (sRingingSince) {
-        if ([now timeIntervalSinceDate:sRingingSince] > 300) [self clearAlarmRinging]; // never stay up longer than 5 minutes
+        // Stays up until you press Snooze/Stop or StandBy closes. This is only a safety net for an alarm that
+        // iOS silenced by itself long ago.
+        if ([now timeIntervalSinceDate:sRingingSince] > 1800) [self clearAlarmRinging];
     } else if (sWatchDate && [now compare:sWatchDate] != NSOrderedAscending) {
         if ([now timeIntervalSinceDate:sWatchDate] < 120) { sRingingSince = sWatchDate; sRingingAlarm = sWatchAlarm; }
         sWatchDate = nil; sWatchAlarm = nil;
@@ -365,20 +380,108 @@ static CFAbsoluteTime sLastAlarmCheck;
     return @{ @"label": label ?: @"Alarm", @"since": sRingingSince };
 }
 
-static void SBYAlarmAction(NSString *selName) {
-    id m = SBYAlarmManagerInstance();
-    SEL sel = NSSelectorFromString(selName);
-    if (!sRingingAlarm || ![m respondsToSelector:sel]) return;
-    @try {
-        id ident = [sRingingAlarm valueForKey:@"alarmID"];
-        if (ident) [m performSelector:sel withObject:ident];
-    } @catch (__unused NSException *e) {
-        @try { [m performSelector:sel withObject:SBYCallString(sRingingAlarm, @"alarmIDString")]; } @catch (__unused NSException *e2) {}
-    }
+#pragma mark Snooze / Stop
+
+// Every identifier form MobileTimer might want: the UUID, its string, or the alarm object itself.
+static NSArray *SBYAlarmIdentifiers(id alarm) {
+    NSMutableArray *ids = [NSMutableArray array];
+    @try { id v = [alarm valueForKey:@"alarmID"]; if (v) [ids addObject:v]; } @catch (__unused NSException *e) {}
+    @try { id v = [alarm valueForKey:@"alarmIDString"]; if (v && ![ids containsObject:v]) [ids addObject:v]; } @catch (__unused NSException *e) {}
+    [ids addObject:alarm];
+    return ids;
 }
 
-+ (void)snoozeAlarm { SBYAlarmAction(@"snoozeAlarmWithIdentifier:"); [self clearAlarmRinging]; sLastAlarmCheck = 0; }
-+ (void)stopAlarm { SBYAlarmAction(@"dismissAlarmWithIdentifier:"); [self clearAlarmRinging]; sLastAlarmCheck = 0; }
+// NAFuture (what MTAlarmManager returns): log how the call ended and report failure so the next attempt can run.
+static BOOL SBYObserveFuture(id fut, NSString *what, void (^onFailure)(void)) {
+    SEL addFail = NSSelectorFromString(@"addFailureBlock:"), addOK = NSSelectorFromString(@"addSuccessBlock:");
+    if (![fut respondsToSelector:addFail]) return NO;
+    void (^fail)(NSError *) = ^(NSError *e) { SBYLog(@"alarm: %@ FAILED: %@", what, e); if (onFailure) onFailure(); };
+    [fut performSelector:addFail withObject:fail];
+    if ([fut respondsToSelector:addOK]) {
+        void (^ok)(id) = ^(id r) { SBYLog(@"alarm: %@ succeeded", what); };
+        [fut performSelector:addOK withObject:ok];
+    }
+    return YES;
+}
+
+static void SBYCollectTitled(UIView *v, NSString *title, NSMutableArray *out, int depth) {
+    if (depth > 14) return;
+    NSString *t = nil;
+    if ([v isKindOfClass:[UILabel class]]) t = ((UILabel *)v).text;
+    else if ([v isKindOfClass:[UIButton class]]) t = [(UIButton *)v titleForState:UIControlStateNormal];
+    if (t.length && [t caseInsensitiveCompare:title] == NSOrderedSame) [out addObject:v];
+    for (UIView *s in [v.subviews copy]) SBYCollectTitled(s, title, out, depth + 1);
+}
+
+// Fallback: press iOS's own Snooze / Stop button if its alarm screen exists somewhere in SpringBoard.
+static BOOL SBYPressSystemButton(NSString *title) {
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        NSMutableArray *found = [NSMutableArray array];
+        SBYCollectTitled(w, title, found, 0);
+        for (UIView *v in found) {
+            for (UIView *p = v; p; p = p.superview) {   // an ordinary button
+                if ([p isKindOfClass:[UIControl class]] && [(UIControl *)p isEnabled]) {
+                    [(UIControl *)p sendActionsForControlEvents:UIControlEventTouchUpInside];
+                    SBYLog(@"alarm: pressed iOS's own '%@' button (%@)", title, NSStringFromClass([p class]));
+                    return YES;
+                }
+            }
+            UIResponder *r = v;   // an alert action
+            while (r && ![r isKindOfClass:[UIAlertController class]]) r = r.nextResponder;
+            for (UIAlertAction *act in [(UIAlertController *)r actions]) {
+                if ([act.title caseInsensitiveCompare:title] != NSOrderedSame) continue;
+                void (^handler)(UIAlertAction *) = nil;
+                @try { handler = [act valueForKey:@"handler"]; } @catch (__unused NSException *e) {}
+                if (handler) {
+                    handler(act);
+                    SBYLog(@"alarm: ran iOS's own '%@' alert action", title);
+                    return YES;
+                }
+            }
+        }
+    }
+    return NO;
+}
+
+// Tries each selector/identifier combination in turn; if one fails (or throws) the next one is tried.
+static void SBYAlarmPerform(BOOL snooze) {
+    NSString *label = snooze ? @"snooze" : @"stop";
+    id m = SBYAlarmManagerInstance(), alarm = sRingingAlarm;
+    if (!m || !alarm) { SBYLog(@"alarm: %@ requested but there is no alarm manager / alarm object", label); }
+    else {
+        NSArray *selNames = snooze ? @[@"snoozeAlarmWithIdentifier:", @"snoozeAlarm:"]
+                                   : @[@"dismissAlarmWithIdentifier:", @"stopAlarmWithIdentifier:", @"dismissAlarm:"];
+        NSMutableArray *attempts = [NSMutableArray array];   // @[selector name, identifier]
+        for (NSString *name in selNames) {
+            SEL sel = NSSelectorFromString(name);
+            if (![m respondsToSelector:sel] || [m methodSignatureForSelector:sel].numberOfArguments != 3) continue;
+            for (id ident in SBYAlarmIdentifiers(alarm)) [attempts addObject:@[name, ident]];
+        }
+        SBYLog(@"alarm: %@ -> %lu call variants to try", label, (unsigned long)attempts.count);
+        __block void (^attempt)(NSUInteger) = nil;
+        attempt = ^(NSUInteger i) {
+            if (i >= attempts.count) { attempt = nil; return; }
+            NSString *name = attempts[i][0];
+            id ident = attempts[i][1];
+            NSString *what = [NSString stringWithFormat:@"%@ %@(%@)", label, name, NSStringFromClass([ident class])];
+            @try {
+                id fut = [m performSelector:NSSelectorFromString(name) withObject:ident];
+                SBYLog(@"alarm: called %@", what);
+                BOOL observed = SBYObserveFuture(fut, what, ^{ attempt(i + 1); });
+                if (!observed) attempt = nil;   // no way to know it failed: treat it as done
+            } @catch (NSException *e) {
+                SBYLog(@"alarm: %@ threw %@", what, e.reason);
+                attempt(i + 1);
+            }
+        };
+        attempt(0);
+    }
+    // Belt and braces: also press iOS's own button if its alarm screen is up.
+    SBYPressSystemButton(snooze ? @"Snooze" : @"Stop");
+}
+
++ (void)snoozeAlarm { SBYAlarmPerform(YES); [self clearAlarmRinging]; sLastAlarmCheck = 0; }
++ (void)stopAlarm { SBYAlarmPerform(NO); [self clearAlarmRinging]; sLastAlarmCheck = 0; }
 + (void)clearAlarmRinging { sRingingSince = nil; sRingingAlarm = nil; }
 
 @end

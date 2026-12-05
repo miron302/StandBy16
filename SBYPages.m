@@ -1111,16 +1111,24 @@ static NSString *SBYClockText(double sec) {
 
 @implementation SBYAlarmPageView {
     CGRect _btn[2]; // 0 = Snooze, 1 = Stop
+    int _pressed;
 }
 
 - (instancetype)initWithFrame:(CGRect)f {
-    if ((self = [super initWithFrame:f])) { self.minuteTransition = NO; self.liveFPS = 30; }
+    if ((self = [super initWithFrame:f])) { self.minuteTransition = NO; self.liveFPS = 30; _pressed = -1; }
     return self;
 }
 
 - (BOOL)handleTapAt:(CGPoint)p {
-    if (CGRectContainsPoint(CGRectInset(_btn[0], -12, -12), p)) { [SBYServices snoozeAlarm]; return YES; }
-    if (CGRectContainsPoint(CGRectInset(_btn[1], -12, -12), p)) { [SBYServices stopAlarm]; return YES; }
+    SBYLog(@"alarm view tapped at %@ (snooze %@, stop %@)", NSStringFromCGPoint(p), NSStringFromCGRect(_btn[0]), NSStringFromCGRect(_btn[1]));
+    for (int i = 0; i < 2; i++) {
+        if (!CGRectContainsPoint(CGRectInset(_btn[i], -14, -14), p)) continue;
+        _pressed = i;   // the button dips for a moment so you can see it registered
+        [self setNeedsDisplay];
+        [[UIImpactFeedbackGenerator new] impactOccurred];
+        if (i == 0) [SBYServices snoozeAlarm]; else [SBYServices stopAlarm];
+        return YES;
+    }
     return NO;
 }
 
@@ -1158,6 +1166,7 @@ static NSString *SBYClockText(double sec) {
     CGRect snooze = CGRectMake(w / 2 - gap / 2 - bw, by - bh / 2, bw, bh);
     CGRect stop = CGRectMake(w / 2 + gap / 2, by - bh / 2, bw, bh);
     _btn[0] = snooze; _btn[1] = stop;
+    if (_pressed == 0) snooze = CGRectInset(snooze, bh * 0.06, bh * 0.06); else if (_pressed == 1) stop = CGRectInset(stop, bh * 0.06, bh * 0.06);
     UIFont *bf = [UIFont systemFontOfSize:bh * 0.42 weight:UIFontWeightSemibold];
     [orange setFill];
     [[UIBezierPath bezierPathWithRoundedRect:snooze cornerRadius:bh / 2] fill];

@@ -316,6 +316,7 @@ enum { SBYViewWidgets = 0, SBYViewClock = 1 };
             });
         }
     } else if (_content) {
+        if (_current == _alarmPage) [SBYServices clearAlarmRinging];   // StandBy closed: the alarm is iOS's business now
         [self hide];
     }
 }
@@ -818,6 +819,7 @@ static CGFloat SBYSmooth(CGFloat x) { x = MAX(0, MIN(1, x)); return x * x * (3 -
     CGPoint tr = [g translationInView:_content];
     CGPoint loc = [g locationInView:_content];
     if (loc.y - tr.y > _content.bounds.size.height - 70) return; // bottom-edge exit swipe: don't drag the page
+    if (_current == _alarmPage) return;   // the alarm view cannot be swiped away: press Snooze or Stop
     if ([self isTakeover:_current]) {
         // takeovers follow your finger and shrink a little
         CGFloat k = MIN(1, hypot(tr.x, tr.y) / 220);
@@ -971,9 +973,11 @@ static CGFloat SBYSmooth(CGFloat x) { x = MAX(0, MIN(1, x)); return x * x * (3 -
         [SBYPageView setDragSuspended:NO];
         _suppressed = YES;
         _previewMode = NO;
+        if (_current == _alarmPage) [SBYServices clearAlarmRinging];
         [self hide];
         return YES;
     }
+    if (_current == _alarmPage) return NO;
     if ([self isTakeover:_current]) {
         if (hypot(tr.x, tr.y) > 60 || fastX || fastY) {
             if (_current == _nowPlaying) { [self minimizeNowPlaying]; return YES; }   // shrinks into the little circle
