@@ -11,6 +11,8 @@
 @end
 @interface BBServer : NSObject @end
 @interface CSCoverSheetViewController : UIViewController @end
+@interface _UIStatusBar : UIView @end
+@interface UIStatusBar_Modern : UIView @end
 
 static void SBYForward(BBBulletin *b) {
     if (![b respondsToSelector:@selector(title)]) return;
@@ -46,6 +48,20 @@ static void SBYForward(BBBulletin *b) {
 // Ask iOS itself to hide the status bar while StandBy is up.
 - (BOOL)prefersStatusBarHidden {
     return [[SBYController shared] standByActive] ? YES : %orig;
+}
+%end
+
+// A status bar that appears or re-lays out while StandBy is up gets hidden straight away.
+%hook _UIStatusBar
+- (void)layoutSubviews {
+    %orig;
+    if ([[SBYController shared] standByActive]) [[SBYController shared] maskChromeView:self];
+}
+%end
+%hook UIStatusBar_Modern
+- (void)layoutSubviews {
+    %orig;
+    if ([[SBYController shared] standByActive]) [[SBYController shared] maskChromeView:self];
 }
 %end
 

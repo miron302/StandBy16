@@ -38,7 +38,14 @@ NSString *const SBYServicesDidUpdate = @"SBYServicesDidUpdate";
 
 #pragma mark - Alarm (MobileTimer, loaded at runtime so nothing to link)
 
+// MobileTimer's "Sync" calls block until the alarm daemon answers. Only SpringBoard may make them: in Settings or the
+// preview app no answer may ever come, which freezes the app.
+static BOOL SBYInSpringBoard(void) {
+    return [[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"];
+}
+
 static id SBYAlarmManagerInstance(void) {
+    if (!SBYInSpringBoard()) return nil;
     static id mgr;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -94,6 +101,7 @@ static id SBYNextAlarmObject(NSDate **fireOut) {
 + (BOOL)timerRemaining:(NSTimeInterval *)remaining total:(NSTimeInterval *)total {
     static id mgr;
     static dispatch_once_t once;
+    if (!SBYInSpringBoard()) return NO;
     dispatch_once(&once, ^{
         dlopen("/System/Library/PrivateFrameworks/MobileTimer.framework/MobileTimer", RTLD_NOW);
         Class c = NSClassFromString(@"MTTimerManager");

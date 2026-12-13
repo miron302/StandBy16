@@ -45,15 +45,25 @@ static CGFloat SBYEaseInOutCubic(CGFloat x) {
 
 static BOOL sAnimationsSuspended, sDragSuspended;
 
+// The speed-ups below are for StandBy itself. The settings preview froze with them, so Settings and the preview app
+// draw the plain way (as in 1.6.0).
+static BOOL SBYFastDrawing(void) {
+    static BOOL yes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ yes = [[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"]; });
+    return yes;
+}
+
 #pragma mark - Base
 
 @implementation SBYPageView {
     NSString *_lastTime, *_prevTime;
-    CFTimeInterval _appearT, _rollT0;
+    CFTimeInterval _appearT, _rollT0, _drawnAt;
     NSTimer *_liveTimer, *_rollTimer;
 }
 + (void)setAnimationsSuspended:(BOOL)suspended { sAnimationsSuspended = suspended; }
 + (void)setDragSuspended:(BOOL)suspended { sDragSuspended = suspended; }
++ (BOOL)isDragSuspended { return sDragSuspended; }
 @synthesize theme = _theme;
 
 - (instancetype)initWithFrame:(CGRect)f {
@@ -67,7 +77,14 @@ static BOOL sAnimationsSuspended, sDragSuspended;
     return self;
 }
 - (SBYTheme *)theme { return _theme ?: [SBYTheme current]; }
-- (void)setTheme:(SBYTheme *)t { _theme = t; [self setNeedsDisplay]; }
+// The controller hands over a fresh theme object 4 times a second: only redraw if it actually looks different.
+- (void)setTheme:(SBYTheme *)t {
+    SBYTheme *o = _theme;
+    _theme = t;
+    BOOL (^same)(id, id) = ^BOOL(id a, id b) { return a == b || [a isEqual:b]; };
+    if (!SBYFastDrawing() || !o || o.night != t.night || !same(o.bright, t.bright) || !same(o.primary, t.primary) || !same(o.dim, t.dim) ||
+        !same(o.faint, t.faint) || !same(o.accent, t.accent) || !same(o.tint, t.tint)) [self setNeedsDisplay];
+}
 - (void)tick {
     NSString *ts = [SBYServices timeString];
     NSString *old = _lastTime;
@@ -79,7 +96,7 @@ static BOOL sAnimationsSuspended, sDragSuspended;
             _prevTime = old;
             _rollT0 = CACurrentMediaTime();
             [_rollTimer invalidate];
-            _rollTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 60 target:self selector:@selector(rollStep) userInfo:nil repeats:YES];
+            _rollTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 30 target:self selector:@selector(rollStep) userInfo:nil repeats:YES];
             [self setNeedsDisplay];
             return;
         }
@@ -90,11 +107,12 @@ static BOOL sAnimationsSuspended, sDragSuspended;
             return;
         }
     }
-    [self setNeedsDisplay];
+    // unchanged time: once a second is plenty for battery, weather and so on
+    if (!SBYFastDrawing() || changed || CACurrentMediaTime() - _drawnAt >= 1.0) [self setNeedsDisplay];
 }
 
 - (void)rollStep {
-    [self setNeedsDisplay];
+    if (!sDragSuspended) [self setNeedsDisplay];
     if (CACurrentMediaTime() - _rollT0 > 0.7) { [_rollTimer invalidate]; _rollTimer = nil; _prevTime = nil; }
 }
 
@@ -105,6 +123,10 @@ static BOOL sAnimationsSuspended, sDragSuspended;
     _liveTimer = nil;
     if (self.window) {
         _appearT = CACurrentMediaTime();
+        if (SBYFastDrawing()) {
+            self.layer.drawsAsynchronously = YES;
+            [self setNeedsDisplay];
+        }
         if (_liveFPS > 0)
             _liveTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / _liveFPS target:self selector:@selector(liveStep) userInfo:nil repeats:YES];
     } else {
@@ -153,6 +175,7 @@ static BOOL sAnimationsSuspended, sDragSuspended;
 }
 - (CGRect)safeRect { return CGRectInset(self.bounds, 46, 8); }
 - (void)drawRect:(CGRect)rect {
+    _drawnAt = CACurrentMediaTime();
     CGContextRef c = UIGraphicsGetCurrentContext();
     CGContextSetFillColorWithColor(c, [UIColor blackColor].CGColor);
     CGContextFillRect(c, self.bounds);
@@ -813,8 +836,10 @@ static const SBYWidgetFn kWidgetFns[SBY_WIDGET_N] = { SBYWidgetClock, SBYWidgetA
 }
 
 - (void)slideStep {
-    [self setNeedsDisplay];
     CFTimeInterval now = CACurrentMediaTime();
+    CGFloat half = self.bounds.size.width / 2;
+    for (int s = 0; s < 2; s++)
+        if (now - _slideT0[s] <= 0.7) [self setNeedsDisplayInRect:CGRectMake(s * half, 0, half, self.bounds.size.height)];
     if (now - _slideT0[0] > 0.6 && now - _slideT0[1] > 0.6) { [_slideTimer invalidate]; _slideTimer = nil; }
 }
 
@@ -1448,6 +1473,8 @@ static UIImage *SBYNightPhoto(UIImage *src, UIColor *color) {
         l.layer.shadowOpacity = 0.35;
         l.layer.shadowRadius = 8;
         l.layer.shadowOffset = CGSizeZero;
+        l.layer.shouldRasterize = SBYFastDrawing();   // the blurred shadow is drawn once, not every frame
+        l.layer.rasterizationScale = [UIScreen mainScreen].scale;
         [self addSubview:l];
     }
     return self;
@@ -1518,6 +1545,7 @@ static UIImage *SBYNightPhoto(UIImage *src, UIColor *color) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         UIImage *img = [UIImage imageWithContentsOfFile:path];
         if (img && night) img = SBYNightPhoto(img, color);
+        if (SBYFastDrawing()) img = [img imageByPreparingForDisplay] ?: img;
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_loading = NO;
             self->_index = next;

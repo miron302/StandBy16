@@ -64,6 +64,12 @@ enum { SBYViewWidgets = 0, SBYViewClock = 1 };
 }
 @end
 
+static BOOL SBYIsChromeClass(NSString *cn) {
+    for (NSString *k in @[@"StatusBar", @"HomeGrabber", @"HomeAffordance", @"HomeIndicator", @"Grabber"])
+        if ([cn containsString:k]) return YES;
+    return NO;
+}
+
 @implementation SBYController {
     UIWindow *_win;
     UIView *_content, *_swatch, *_banner;
@@ -439,7 +445,7 @@ enum { SBYViewWidgets = 0, SBYViewClock = 1 };
     _mini.transform = CGAffineTransformIdentity;
     _dragTarget = nil;
     _dragAxis = 0;
-    [SBYPageView setDragSuspended:NO];
+    [self endDragRendering];
 
     // Reopen on whichever view / style was used last, like StandBy does.
     _viewIndex = [SBYPrefs integerForKey:@"lastView"] == SBYViewWidgets ? SBYViewWidgets : SBYViewClock;
@@ -614,7 +620,7 @@ static BOOL SBYIsWallpaperClass(NSString *cn) {
 }
 
 - (void)tickNow {
-    if (!_current) return;
+    if (!_current || [SBYPageView isDragSuspended]) return;   // nothing may steal frames from a swipe
     // While the screen is off only refresh every ~5s (keeps it ready without burning battery).
     if ([self isScreenBlanked]) { if (++_offTicks % 20 != 0) return; } else _offTicks = 0;
     // The lock screen may reorder or resize its views; keep StandBy on top and sized to its parent.
@@ -630,7 +636,7 @@ static BOOL SBYIsWallpaperClass(NSString *cn) {
     if ([self callActive] && ![self callsViewEnabled]) { [self reevaluate]; return; }
     _tickCount++;
     if (_tickCount % 8 == 0) [SBYServices refreshNowPlaying];
-    if (_tickCount % 4 == 0) { [self hideSiblings]; [self hideSystemChrome]; }
+    if (_tickCount % 16 == 0) { [self hideSiblings]; [self hideSystemChrome]; }
 
     [self syncAlwaysOn];
     SBYPageView *want = [self desiredOverlay] ?: [self baseView];
@@ -914,6 +920,11 @@ static CGFloat SBYSmooth(CGFloat x) { x = MAX(0, MIN(1, x)); return x * x * (3 -
         [_dragHaptics prepare];
     }
 }
+- (void)endDragRendering {
+    [SBYPageView setDragSuspended:NO];
+    for (UIView *v in _content.subviews) if ([v isKindOfClass:[SBYPageView class]]) v.layer.shouldRasterize = NO;
+}
+
 - (void)prepareDragTarget:(CGPoint)tr {
     _dragTarget = nil;
     SBYPageView *target = nil;
@@ -956,6 +967,12 @@ static CGFloat SBYSmooth(CGFloat x) { x = MAX(0, MIN(1, x)); return x * x * (3 -
     }
     if (!_dragHaptics) _dragHaptics = [UISelectionFeedbackGenerator new];
     [_dragHaptics prepare];
+    // flatten pages that have layers of their own, so fading them doesn't re-composite every frame
+    for (UIView *v in @[ _current, target ]) {
+        if (!v.subviews.count) continue;
+        v.layer.rasterizationScale = [UIScreen mainScreen].scale;
+        v.layer.shouldRasterize = YES;
+    }
     [SBYPageView setDragSuspended:YES];   // no background redraws while the pages are moving: keeps the drag smooth
 }
 
@@ -979,7 +996,7 @@ static CGFloat SBYSmooth(CGFloat x) { x = MAX(0, MIN(1, x)); return x * x * (3 -
             [old removeFromSuperview];
             next.alpha = 1;
             [next skipEntrance];
-            [SBYPageView setDragSuspended:NO];
+            [self endDragRendering];
             if (self->_cyl == cyl) self->_cyl = nil;
         }];
         return;
@@ -1000,7 +1017,7 @@ static CGFloat SBYSmooth(CGFloat x) { x = MAX(0, MIN(1, x)); return x * x * (3 -
         [old removeFromSuperview];
         old.alpha = 1;
         old.transform = CGAffineTransformIdentity;
-        [SBYPageView setDragSuspended:NO];
+        [self endDragRendering];
     }];
 }
 - (void)cancelDragWithVelocity:(CGPoint)vel {
@@ -1015,7 +1032,7 @@ static CGFloat SBYSmooth(CGFloat x) { x = MAX(0, MIN(1, x)); return x * x * (3 -
             cur.hidden = NO;
             [t removeFromSuperview];
             t.alpha = 1;
-            [SBYPageView setDragSuspended:NO];
+            [self endDragRendering];
             if (self->_cyl == cyl) self->_cyl = nil;
         }];
         return;
@@ -1032,7 +1049,7 @@ static CGFloat SBYSmooth(CGFloat x) { x = MAX(0, MIN(1, x)); return x * x * (3 -
         [t removeFromSuperview];
         t.transform = CGAffineTransformIdentity;
         t.alpha = 1;
-        [SBYPageView setDragSuspended:NO];
+        [self endDragRendering];
     }];
 }
 // Spring back when the swipe didn't lead anywhere.
@@ -1057,7 +1074,7 @@ static CGFloat SBYSmooth(CGFloat x) { x = MAX(0, MIN(1, x)); return x * x * (3 -
         [_dragTarget removeFromSuperview];
         _dragTarget = nil;
         _dragAxis = 0;
-        [SBYPageView setDragSuspended:NO];
+        [self endDragRendering];
     } else {
         [_cyl finish];
     }
@@ -1075,7 +1092,7 @@ static CGFloat SBYSmooth(CGFloat x) { x = MAX(0, MIN(1, x)); return x * x * (3 -
         [self endCylinder];
         if (_dragTarget) { [_dragTarget removeFromSuperview]; _dragTarget = nil; }
         _dragAxis = 0;
-        [SBYPageView setDragSuspended:NO];
+        [self endDragRendering];
         _suppressed = YES;
         _previewMode = NO;
         if (_current == _alarmPage) [SBYServices clearAlarmRinging];
@@ -1396,11 +1413,6 @@ static CGFloat SBYSmooth(CGFloat x) { x = MAX(0, MIN(1, x)); return x * x * (3 -
 
 #pragma mark - Hiding the iOS lock screen UI while StandBy is up
 
-static BOOL SBYIsChromeClass(NSString *cn) {
-    for (NSString *k in @[@"StatusBar", @"HomeGrabber", @"HomeAffordance", @"HomeIndicator", @"Grabber"])
-        if ([cn containsString:k]) return YES;
-    return NO;
-}
 
 - (void)hideView:(UIView *)v {
     if (!v || v == _content) return;
@@ -1493,36 +1505,30 @@ static BOOL SBYIsChromeClass(NSString *cn) {
 }
 
 // Backup: black covers over the status bar / home indicator strips in any other window that sits above us.
+// Status bar and home indicator are hidden by giving those views an empty mask. Nothing is painted on screen, and the
+// system can change their alpha as much as it likes without them showing.
+- (void)maskChromeView:(UIView *)v {
+    if (![SBYPrefs boolForKey:@"hideSystemUI"] || !_content || v.maskView || v.layer.mask) return;
+    if (!_covers) _covers = [NSMutableArray array];
+    v.maskView = [[UIView alloc] initWithFrame:CGRectZero];
+    [_covers addObject:v];
+    SBYLog(@"masked %@ in %@", NSStringFromClass([v class]), NSStringFromClass([v.window class]));
+}
+
+- (void)maskChromeIn:(UIView *)v depth:(int)depth {
+    if (depth > 12 || v == _content) return;
+    if (SBYIsChromeClass(NSStringFromClass([v class]))) { [self maskChromeView:v]; return; }
+    for (UIView *s in v.subviews) [self maskChromeIn:s depth:depth + 1];
+}
+
 - (void)coverChrome {
     if (![SBYPrefs boolForKey:@"hideSystemUI"] || !_content) return;
-    if (!_covers) _covers = [NSMutableArray array];
-    UIWindow *own = _content.window;
-    for (UIWindow *w in [UIApplication sharedApplication].windows) {
-        if (w == own || w == _win || w.hidden || w.alpha < 0.01) continue;
-        if (own && w.windowLevel < own.windowLevel && !_levelRaised) continue;
-        UIView *existing = [w viewWithTag:0x5B16];
-        if (existing) { [w bringSubviewToFront:existing]; continue; }
-        CGRect wb = w.bounds;
-        UIEdgeInsets ins = w.safeAreaInsets;
-        void (^add)(CGRect) = ^(CGRect r) {
-            UIView *v = [[UIView alloc] initWithFrame:r];
-            v.backgroundColor = [UIColor blackColor];
-            v.userInteractionEnabled = NO;
-            v.tag = 0x5B16;
-            [w addSubview:v];
-            [self->_covers addObject:v];
-        };
-        if (wb.size.height <= 100) { add(wb); }   // a strip window (e.g. the status bar's own window)
-        else {
-            add(CGRectMake(0, 0, wb.size.width, MAX(44, ins.top)));
-            add(CGRectMake(0, wb.size.height - MAX(34, ins.bottom), wb.size.width, MAX(34, ins.bottom)));
-        }
-        SBYLog(@"covered strips of window %@", NSStringFromClass([w class]));
-    }
+    for (UIWindow *w in [UIApplication sharedApplication].windows)
+        if (w != _win && !w.hidden) [self maskChromeIn:w depth:0];
 }
 
 - (void)removeCovers {
-    for (UIView *v in _covers) [v removeFromSuperview];
+    for (UIView *v in _covers) v.maskView = nil;
     [_covers removeAllObjects];
 }
 

@@ -5,6 +5,7 @@
 @interface SBYController : NSObject
 + (instancetype)shared;
 - (void)start;
+- (void)maskChromeView:(UIView *)v;   // no-op unless StandBy is up
 // Enlarged notification banner (called from the BBServer hooks in Tweak.x).
 - (void)showBannerApp:(NSString *)app title:(NSString *)title message:(NSString *)message sectionID:(NSString *)sectionID;
 // Called from the CSCoverSheetViewController hook in Tweak.x.

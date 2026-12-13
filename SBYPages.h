@@ -13,6 +13,7 @@
 // Draws one character of the time with the entrance pop (order>=0, staggered) and the digit-roll animation.
 - (void)drawChar:(NSString *)ch index:(NSUInteger)i order:(NSInteger)order at:(CGPoint)pt font:(UIFont *)font color:(UIColor *)color;
 - (void)tick;
++ (BOOL)isDragSuspended;
 - (void)prepareForSnapshot;                           // lay out and load everything before being rendered offscreen
 - (void)skipEntrance;                                 // show digits at once instead of popping in
 - (CGRect)safeRect;                                   // inset for the notch / rounded corners
