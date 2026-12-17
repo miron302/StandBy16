@@ -945,6 +945,9 @@ static CGFloat SBYSmooth(CGFloat x) { x = MAX(0, MIN(1, x)); return x * x * (3 -
     target.frame = CGRectOffset(_content.bounds, _shift.x, _shift.y);
     target.alpha = 0;
     [_content addSubview:target];
+    // Pages pop their digits in after they appear. Nothing redraws during a swipe, so without this the incoming page
+    // would stay in its "just appeared" state, colon dots only, until you let go.
+    [target skipEntrance];
     [self raiseOverlays];
     _dragTarget = target;
     _dragPastDetent = NO;
@@ -953,6 +956,7 @@ static CGFloat SBYSmooth(CGFloat x) { x = MAX(0, MIN(1, x)); return x * x * (3 -
         target.alpha = 1;
         target.transform = CGAffineTransformIdentity;
         target.bounds = _current.bounds;
+        [target skipEntrance];
         [target prepareForSnapshot];
         _cylProgress = 0;
         _cyl = [[SBYCylinder alloc] initWithContainer:_content from:_current to:target direction:_dragDir];
@@ -963,6 +967,7 @@ static CGFloat SBYSmooth(CGFloat x) { x = MAX(0, MIN(1, x)); return x * x * (3 -
         } else {
             [_content addSubview:target];
         }
+        [target skipEntrance];   // being added to the window restarted its entrance
         [self raiseOverlays];
     }
     if (!_dragHaptics) _dragHaptics = [UISelectionFeedbackGenerator new];

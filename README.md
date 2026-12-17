@@ -1,7 +1,7 @@
 # StandBy16
 
 StandBy for iPhones on iOS 16. Plug in, lock, turn it sideways, and your phone becomes a bedside clock.
-Made for iPhone X on iOS 16 with a rootless jailbreak (palera1n / Dopamine). **Version 1.6.1**
+Made for iPhone X on iOS 16 with a rootless jailbreak (palera1n / Dopamine). **Version 1.6.2**
 
 ## Install
 Install the `.deb` with Sileo or Filza, then respring. Open **Settings > StandBy16** to customize it.
